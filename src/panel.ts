@@ -17,6 +17,8 @@ const BLOCK_SIZE = 480
 const QUIET_TRIES = 12
 /** Give up after this many tries even if the panel is still sending other messages */
 const MAX_TRIES = 60
+/** Tries at starting a session which are acknowledged but not answered, before moving on */
+const START_TRIES = 3
 /** How long the panel may take to announce the selected keys of a new layout */
 const ANNOUNCE_TIME = 5000
 
@@ -60,6 +62,7 @@ export class PanelLink extends EventEmitter<PanelEvents> {
 	#onReply: ((reply: number) => void) | undefined
 	#online = false
 	#heard = false
+	#heardMessage = false
 
 	#keys: KeyState[] = emptyKeys()
 	#layout: BuiltLayout | undefined
@@ -224,10 +227,12 @@ export class PanelLink extends EventEmitter<PanelEvents> {
 		// The panel resends lost messages oldest first, so a reply can be held up behind others.
 		// While it is still talking, the link is fine
 		let quiet = 0
+		let ignored = 0
 		for (let attempt = 0; attempt < MAX_TRIES && quiet < QUIET_TRIES; attempt++) {
 			if (this.#stop.signal.aborted) throw new Error('Stopped')
 			frame[2] = this.#lastReceived
 			this.#heard = false
+			this.#heardMessage = false
 			const reply = new Promise<number | undefined>((resolve) => {
 				const timer = setTimeout(() => resolve(undefined), this.#options.replyTimeout)
 				this.#onReply = (value) => {
@@ -240,6 +245,13 @@ export class PanelLink extends EventEmitter<PanelEvents> {
 			this.#onReply = undefined
 			if (value !== undefined) return value
 			quiet = this.#heard ? 0 : quiet + 1
+
+			// A panel which has just started, or has only seen message 0, takes another message 0 as a
+			// repeat. It acknowledges it but never answers, so carry on with message 1
+			if (frame[1] === 0 && this.#heard && !this.#heardMessage && ++ignored >= START_TRIES) {
+				frame[1] = 1
+				this.#sequence = 2
+			}
 		}
 		throw new Error('No answer from the panel')
 	}
@@ -247,6 +259,7 @@ export class PanelLink extends EventEmitter<PanelEvents> {
 	#receive(frame: Buffer): void {
 		this.#heard = true
 		if (frame.length <= 5) return // Only an acknowledgement
+		this.#heardMessage = true
 		const sequence = frame[1]
 		this.#lastReceived = sequence
 		this.#socket?.send(Buffer.from([1, 0, sequence, 0, 0]), this.#options.panelPort, this.#ip)
